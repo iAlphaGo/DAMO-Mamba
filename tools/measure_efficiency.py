@@ -1,28 +1,37 @@
 import argparse
 import json
 import os
+from pathlib import Path
+import subprocess
 import sys
 import traceback
 
 import torch
 import torch.nn as nn
 
-ROOT = '/root/autodl-tmp'
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+COMPARISON_ROOT = Path(
+    os.environ.get('DAMO_COMPARISON_ROOT', str(PROJECT_ROOT.parent))
+)
 DEVICE = torch.device('cuda:0')
+METHODS = [
+    'DAMO-Mamba', 'DWNet', 'U-Shape', 'DM-Water', 'Spectroformer',
+    'CE-VAE', 'Phaseformer', 'SS-UIE', 'MGARIF-Net', 'MRU-Mamba', 'PMGMamba',
+]
 
 
 def activate(repo):
-    path = os.path.join(ROOT, repo)
+    path = PROJECT_ROOT if repo == 'DAMO-Mamba' else COMPARISON_ROOT / repo
     os.chdir(path)
-    sys.path.insert(0, path)
+    sys.path.insert(0, str(path))
 
 
 def build(name):
     x = torch.randn(1, 3, 256, 256, device=DEVICE)
-    if name == 'DAGMamba':
-        activate('DAGMamba')
-        from model import DAGMamba
-        model = DAGMamba(base_dim=24, mamba_layers=4, scan_strategy_name='adaptive', num_orientations=4)
+    if name == 'DAMO-Mamba':
+        activate('DAMO-Mamba')
+        from damo_mamba import DAMOMamba
+        model = DAMOMamba(base_dim=24, mamba_layers=4, num_orientations=4)
         return model, (x,), lambda: model(x), 1
     if name == 'DWNet':
         activate('Deep-WaveNet-Underwater-Image-Restoration')
@@ -40,8 +49,8 @@ def build(name):
         activate('DM_underwater')
         import model as Model
         from core.logger import dict_to_nonedict
-        with open('config/underwater.json') as f:
-            opt = json.loads(''.join(line.split('//')[0] + '\n' for line in f))
+        with open('config/underwater.json') as file:
+            opt = json.loads(''.join(line.split('//')[0] + '\n' for line in file))
         opt['phase'] = 'val'
         opt['gpu_ids'] = [0]
         opt['path']['resume_state'] = os.path.abspath('experiments_supervised/I950000_E3369')
@@ -53,9 +62,11 @@ def build(name):
         t = torch.full((1,), 1000, device=DEVICE, dtype=torch.long)
         xd = torch.randn(1, 6, 256, 256, device=DEVICE)
         data = {'SR': x, 'style': x, 'HR': x}
+
         def sample():
             diffusion.feed_data(data)
             return net.super_resolution(diffusion.data, continous=False)
+
         return denoiser, (xd, t), sample, 10
     if name == 'Spectroformer':
         activate('Spectroformer')
@@ -73,8 +84,8 @@ def build(name):
         sys.modules['lightning.pytorch'] = lightning_pytorch
         sys.modules['lightning.pytorch.utilities'] = lightning_utilities
         sys.modules['lightning.pytorch.utilities.rank_zero'] = rank_zero
-        from src.modules.autoencoder import Encoder, Decoder
-        from src.modules.capsules import PrimaryCaps, DigitCaps
+        from src.modules.autoencoder import Decoder, Encoder
+        from src.modules.capsules import DigitCaps, PrimaryCaps
         ddconfig = {
             'double_z': False, 'z_channels': 256, 'resolution': 256,
             'in_channels': 3, 'out_ch': 3, 'ch': 128,
@@ -82,6 +93,7 @@ def build(name):
             'attn_resolutions': [16], 'dropout': 0.0,
         }
         embed_dim = 256
+
         class CEVAEInference(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -91,12 +103,14 @@ def build(name):
                 self.decoder = Decoder(**ddconfig)
                 self.quant_conv = nn.Conv2d(ddconfig['z_channels'], embed_dim, 1)
                 self.post_quant_conv = nn.Conv2d(embed_dim, ddconfig['z_channels'], 1)
+
             def forward(self, x):
                 enc = self.encoder(x)
                 primary = self.primary(enc)
                 _, quant = self.digitcaps(primary)
                 quant = self.quant_conv(quant)
                 return self.decoder(enc, self.post_quant_conv(quant))
+
         model = CEVAEInference()
         return model, (x,), lambda: model(x), 1
     if name == 'Phaseformer':
@@ -116,7 +130,9 @@ def build(name):
     if name == 'MRU-Mamba':
         activate('MRUMamba')
         import importlib.util
-        spec = importlib.util.spec_from_file_location('mrumamba_standalone', os.path.abspath('model/MRUMamba/MRUMamba.py'))
+        spec = importlib.util.spec_from_file_location(
+            'mrumamba_standalone', os.path.abspath('model/MRUMamba/MRUMamba.py')
+        )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         model = module.MRUMamba()
@@ -135,15 +151,25 @@ def build(name):
 def manual_macs(model, args):
     total = [0]
     hooks = []
-    def conv2d(m, inp, out):
-        total[0] += (m.in_channels // m.groups) * m.kernel_size[0] * m.kernel_size[1] * m.out_channels * out.shape[0] * out.shape[2] * out.shape[3]
-    def convt2d(m, inp, out):
+
+    def conv2d(module, inp, out):
+        total[0] += ((module.in_channels // module.groups)
+                     * module.kernel_size[0] * module.kernel_size[1]
+                     * module.out_channels * out.shape[0] * out.shape[2] * out.shape[3])
+
+    def convt2d(module, inp, out):
         x = inp[0]
-        total[0] += (m.out_channels // m.groups) * m.kernel_size[0] * m.kernel_size[1] * m.in_channels * x.shape[0] * x.shape[2] * x.shape[3]
-    def conv1d(m, inp, out):
-        total[0] += (m.in_channels // m.groups) * m.kernel_size[0] * m.out_channels * out.shape[0] * out.shape[2]
-    def linear(m, inp, out):
-        total[0] += m.in_features * m.out_features * (inp[0].numel() // m.in_features)
+        total[0] += ((module.out_channels // module.groups)
+                     * module.kernel_size[0] * module.kernel_size[1]
+                     * module.in_channels * x.shape[0] * x.shape[2] * x.shape[3])
+
+    def conv1d(module, inp, out):
+        total[0] += ((module.in_channels // module.groups) * module.kernel_size[0]
+                     * module.out_channels * out.shape[0] * out.shape[2])
+
+    def linear(module, inp, out):
+        total[0] += module.in_features * module.out_features * (inp[0].numel() // module.in_features)
+
     for module in model.modules():
         if isinstance(module, nn.ConvTranspose2d):
             hooks.append(module.register_forward_hook(convt2d))
@@ -178,23 +204,17 @@ def cuda_time(fn, warmup, runs):
     return start.elapsed_time(end) / 1000.0 / runs
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--model', required=True)
-    parser.add_argument('--warmup', type=int, default=20)
-    parser.add_argument('--runs', type=int, default=100)
-    parser.add_argument('--out', required=True)
-    args = parser.parse_args()
+def measure(model_name, warmup, runs):
     torch.manual_seed(0)
     torch.cuda.manual_seed_all(0)
     torch.backends.cudnn.benchmark = True
-    model, profile_args, infer_fn, sampling_steps = build(args.model)
+    model, profile_args, infer_fn, sampling_steps = build(model_name)
     model = model.to(DEVICE).eval()
-    params = sum(p.numel() for p in model.parameters())
+    params = sum(parameter.numel() for parameter in model.parameters())
     manual = manual_macs(model, profile_args)
-    seconds = cuda_time(infer_fn, args.warmup, args.runs)
-    result = {
-        'model': args.model,
+    seconds = cuda_time(infer_fn, warmup, runs)
+    return {
+        'model': model_name,
         'gpu': torch.cuda.get_device_name(0),
         'input': '1x3x256x256',
         'dtype': 'FP32',
@@ -204,12 +224,44 @@ def main():
         'sampling_steps': sampling_steps,
         'full_inference_macs_g': manual * sampling_steps / 1e9,
         'time_s': seconds,
-        'warmup': args.warmup,
-        'runs': args.runs,
+        'warmup': warmup,
+        'runs': runs,
     }
-    with open(args.out, 'w') as f:
-        json.dump(result, f, indent=2)
-    print(json.dumps(result, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--methods', nargs='+', choices=METHODS, default=['DAMO-Mamba'])
+    parser.add_argument('--warmup', type=int, default=20)
+    parser.add_argument('--runs', type=int, default=100)
+    parser.add_argument('--out_dir', default=str(PROJECT_ROOT / 'outputs' / 'efficiency'))
+    parser.add_argument('--model', choices=METHODS, help=argparse.SUPPRESS)
+    parser.add_argument('--out', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.model:
+        result = measure(args.model, args.warmup, args.runs)
+        text = json.dumps(result, indent=2)
+        if args.out:
+            output = Path(args.out)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text)
+        print(text)
+        return
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for method in args.methods:
+        output = out_dir / f'efficiency_{method}.json'
+        subprocess.run(
+            [
+                sys.executable, str(Path(__file__).resolve()),
+                '--model', method, '--out', str(output),
+                '--warmup', str(args.warmup), '--runs', str(args.runs),
+            ],
+            cwd=PROJECT_ROOT,
+            check=True,
+        )
 
 
 if __name__ == '__main__':

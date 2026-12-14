@@ -2,19 +2,34 @@
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+.venv/
 
-# Local environment and secrets
+# Local environment
 .env
 .env.*
 
-# Datasets and generated images
+# Data, checkpoints, and generated artifacts
 datasets/
-facades/
-astar_visual_outputs/
-visualizations/
-
-# Training and evaluation artifacts
 outputs/
 ckpt/
+ablations/outputs/
+test_results/
+enhanced/
+compare/
 *.pt
 *.pth
+*.log
+finish.done
+metrics.csv
+summary.json
+selection.json
+
+# Images
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.tif
+*.tiff
+*.webp

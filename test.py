@@ -1,181 +1,154 @@
-#from models import CC_Module
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
-import cv2
+"""评估 checkpoint，并输出增强图、对比图和六项/三项指标。"""
+
+import argparse
+import csv
+import json
 import os
+from glob import glob
+from os.path import basename, join
+from pathlib import Path
+
+import lpips as _lpips
 import numpy as np
-import time
-from options import opt
-import math
-import shutil
-from tqdm import tqdm
-from measure_ssim_psnr import *
-# from measure_uiqm import *
-from model import DAGMamba # Assuming model is in model_ablations.py
-import matplotlib.pyplot as plt
+import torch
+from PIL import Image
 
-# --- Visualization Utility (Updated) ---
-def save_visualizations(base_images, visualizations, feature_map_shape, output_dir="visualizations", file_name_prefix=None):
-    """
-    Saves visual comparisons of A* paths and saliency maps overlaid on images.
+from damo_mamba import DAMOMamba
+from damo_mamba.metrics import (
+    calculate_psnr,
+    calculate_ssim,
+    compute_uciqe,
+    compute_uiqm_uism,
+)
 
-    Args:
-        base_images (Tensor): The original batch of input images.
-        visualizations (dict): A dictionary from the model containing saliency maps and paths.
-        feature_map_shape (tuple): The (H, W) of the feature map to scale paths correctly.
-        output_dir (str): Directory to save the output images.
-        file_name_prefix (str, optional): A unique prefix (like the original filename) 
-                                          to prevent overwriting files.
-    """
-    if not visualizations:
-        print("No visualization data to save (run model in eval mode with 'astar' scan).")
-        return
-
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Detach and move tensors to CPU for numpy/matplotlib processing
-    base_images = base_images.detach().permute(0, 2, 3, 1).cpu().numpy()
-    
-    saliency_maps = visualizations['saliency_maps'].cpu().numpy()
-    paths_batch = visualizations['paths']
-    
-    feat_H, feat_W = feature_map_shape
-    img_H, img_W = base_images.shape[1], base_images.shape[2]
-    
-    # Calculate scaling factors to project paths onto the original image size
-    scale_h = img_H / feat_H
-    scale_w = img_W / feat_W
-
-    for i in range(len(base_images)):
-        fig, ax = plt.subplots(1, 1, figsize=(10, 10))
-        
-        # 1. Display the original image as the base layer
-        ax.imshow(base_images[i])
-        
-        # 2. Overlay the saliency map as a semi-transparent heatmap
-        # Upsample the low-res saliency map to match the original image dimensions
-        saliency_resized = np.kron(saliency_maps[i], np.ones((int(scale_h), int(scale_w))))
-        ax.imshow(saliency_resized, cmap='jet', alpha=0.5) # 'jet' is a common heatmap colormap
-        
-        # 3. Overlay the computed A* paths
-        paths_for_image = paths_batch[i]
-        for path in paths_for_image:
-            if not path or len(path) < 2: continue
-            # Unzip path coordinates
-            r_coords, c_coords = zip(*path)
-            # Scale path coordinates from feature map space to original image space
-            scaled_c = [c * scale_w + scale_w / 2 for c in c_coords]
-            scaled_r = [r * scale_h + scale_h / 2 for r in r_coords]
-            ax.plot(scaled_c, scaled_r, marker='o', markersize=3, linestyle='-', linewidth=4, color='red')
-
-        # ax.set_title(f"Image {file_name_prefix or i+1} with Saliency Heatmap and A* Paths")
-        ax.axis('off')
-        
-        plt.tight_layout()
-        
-        # Construct a unique filename to avoid overwriting
-        if file_name_prefix:
-            # Sanitize the prefix by removing the file extension
-            prefix = os.path.splitext(file_name_prefix)[0]
-            save_path = os.path.join(output_dir, f"{prefix}.png")
-        else:
-            # Fallback for when no prefix is provided
-            save_path = os.path.join(output_dir, f"visualization_batch_{i}.png")
-
-        plt.savefig(save_path, bbox_inches='tight', pad_inches=0.0)
-        plt.close(fig)
-        # print(f"Saved A* path visualization to {save_path}") # Optional: uncomment for verbose output
-
-def tensor2img(img_tensor):
-    """
-    Input image tensor shape must be [B C H W]
-    the return image numpy array shape is [B H W C]
-    """
-    res = img_tensor.numpy()
-    res = (res + 1.0) / 2.0
-    res = np.clip(res, 0.0, 1.0)
-    res = res * 255
-    res = res.transpose((0,2,3,1))
-    return res
+PROJECT_ROOT = Path(__file__).resolve().parent
+DATASETS_ROOT = os.environ.get('DAMO_DATASETS_ROOT', str(PROJECT_ROOT / 'datasets'))
+IM_RES = (256, 256)
 
 
-CHECKPOINTS_DIR = opt.checkpoints_dir
-INP_DIR = opt.testing_dir_inp
-CLEAN_DIR = opt.testing_dir_gt
+def load_img(path, device):
+    img = Image.open(path).convert('RGB').resize(IM_RES)
+    return torch.from_numpy(np.array(img) / 255.0).permute(2, 0, 1).unsqueeze(0).float().to(device)
 
-device = 'cuda:0' if torch.cuda.is_available() else 'cpu'        
-#device = 'cpu'
-ch = 3
 
-network = DAGMamba(base_dim=24, mamba_layers=4, scan_strategy_name='adaptive', num_orientations=4)
-checkpoint = torch.load(os.path.join(CHECKPOINTS_DIR,"netG_LSUI.pt"),weights_only=False)
-network.load_state_dict(checkpoint['model_state_dict'], strict=False)
-network.eval()
-network.to(device)
+def save_triplet(inp_t, pred_t, gt_t, path):
+    def to_pil(tensor):
+        return Image.fromarray(
+            (tensor[0].detach().cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+        )
 
-result_dir = './facades/LSUI_FDL_62/'
-if not os.path.exists(result_dir):
-    os.makedirs(result_dir)
+    w, h = IM_RES
+    panel = Image.new('RGB', (w * 3 + 8, h), color=(255, 255, 255))
+    panel.paste(to_pil(inp_t), (0, 0))
+    panel.paste(to_pil(pred_t), (w + 4, 0))
+    panel.paste(to_pil(gt_t), (2 * w + 8, 0))
+    panel.save(path)
 
-if __name__ =='__main__':
+
+def main(model_builder=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ckpt', required=True, help='checkpoint 路径')
+    parser.add_argument('--out_dir', required=True, help='结果输出目录')
+    parser.add_argument('--dataset', default='LSUI', choices=['LSUI', 'UIEB'])
+    parser.add_argument('--test_inp', default=None, help='覆盖测试输入目录')
+    parser.add_argument('--test_gt', default=None, help='覆盖测试参考目录')
+    parser.add_argument('--nr', action='store_true', help='无参考模式：只算 UIQM/UISM/UCIQE')
+    args = parser.parse_args()
+    if not args.nr:
+        ds_test = join(DATASETS_ROOT, args.dataset, 'test')
+        args.test_inp = args.test_inp or join(ds_test, 'raw')
+        args.test_gt = args.test_gt or join(ds_test, 'gt')
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    os.makedirs(join(args.out_dir, 'enhanced'), exist_ok=True)
+    if not args.nr:
+        os.makedirs(join(args.out_dir, 'compare'), exist_ok=True)
+
+    if model_builder is None:
+        model_builder = lambda: DAMOMamba(
+            base_dim=24, mamba_layers=4, num_orientations=4
+        )
+    net = model_builder().to(device)
+    ckpt = torch.load(args.ckpt, map_location=device)
+    net.load_state_dict(ckpt['model_state_dict'])
+    net.eval()
+    print(f'[LOAD] {args.ckpt} (epoch {ckpt.get("epoch", "?")})')
+    print(f'[DATA] inp={args.test_inp}' + ('' if args.nr else f' gt={args.test_gt}'))
+
+    lpips_fn = None
+    if not args.nr:
+        lpips_fn = _lpips.LPIPS(net='vgg', verbose=False).to(device).eval()
+
+    inp_paths = sorted(glob(join(args.test_inp, '*.*')))
+    gt_paths = {}
+    if not args.nr:
+        gt_paths = {
+            basename(path).split('.')[0]: path
+            for path in sorted(glob(join(args.test_gt, '*.*')))
+        }
+
+    rows = []
     with torch.no_grad():
-        total_files = os.listdir(INP_DIR)
-        st = time.time()
-        with tqdm(total=len(total_files)) as t:
-            total_path_len = 0
-            path_len_list=[]
-            for m in total_files:
-            
-                img = cv2.resize(cv2.imread(INP_DIR + str(m)), (256,256), cv2.INTER_CUBIC)
-                # img = cv2.imread(INP_DIR + str(m))
-                img = img[:, :, ::-1]   
-                img = np.float32(img) / 255.0
-                h,w,c=img.shape
+        for inp_p in inp_paths:
+            name = basename(inp_p).split('.')[0]
+            if not args.nr and name not in gt_paths:
+                continue
 
-                train_x = np.zeros((1, ch, h, w)).astype(np.float32)
+            inp_t = load_img(inp_p, device)
+            gt_t = load_img(gt_paths[name], device) if not args.nr else None
+            pred_t, _ = net(inp_t)
+            pred_t = torch.clamp(pred_t, 0.0, 1.0)
 
-                train_x[0,0,:,:] = img[:,:,0]
-                train_x[0,1,:,:] = img[:,:,1]
-                train_x[0,2,:,:] = img[:,:,2]
-                dataset_torchx = torch.from_numpy(train_x)
-                dataset_torchx=dataset_torchx.to(device)
+            row = {'name': name}
+            if not args.nr:
+                pred_u8 = (pred_t[0].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                gt_u8 = (gt_t[0].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+                row['psnr'] = calculate_psnr(pred_u8, gt_u8)
+                row['ssim'] = calculate_ssim(pred_u8, gt_u8)
+                row['lpips'] = float(lpips_fn(pred_t * 2 - 1, gt_t * 2 - 1).item())
 
-                output, path_len, viz_data=network(dataset_torchx)
-                output = (output.clamp_(0.0, 1.0)[0].detach().cpu().numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
-                output = output[:, :, ::-1]
-                cv2.imwrite(os.path.join(result_dir + str(m)), output)
+            row['uiqm'], row['uism'] = compute_uiqm_uism(pred_t[0].float())
+            row['uciqe'] = compute_uciqe(pred_t[0].float())
+            Image.fromarray(
+                (pred_t[0].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            ).save(join(args.out_dir, 'enhanced', f'{name}.png'))
+            if not args.nr:
+                save_triplet(inp_t, pred_t, gt_t, join(args.out_dir, 'compare', f'{name}.png'))
 
-                feature_map_shape = (h // 4, w // 4) 
-                save_visualizations(
-                    base_images=dataset_torchx, 
-                    visualizations=viz_data, 
-                    feature_map_shape=feature_map_shape,
-                    output_dir="astar_visual_outputs",
-                    file_name_prefix=m  # <-- FIX: Pass the unique filename here
-                )
+            rows.append(row)
+            if args.nr:
+                print(f'[{name}] UIQM={row["uiqm"]:.4f} UISM={row["uism"]:.4f} UCIQE={row["uciqe"]:.4f}')
+            else:
+                print(f'[{name}] PSNR={row["psnr"]:.3f} SSIM={row["ssim"]:.4f} LPIPS={row["lpips"]:.4f} '
+                      f'UIQM={row["uiqm"]:.4f} UISM={row["uism"]:.4f} UCIQE={row["uciqe"]:.4f}')
 
-                total_path_len = total_path_len + path_len
-                path_len_list.append(path_len)
+    fields = ['name'] + ([] if args.nr else ['psnr', 'ssim', 'lpips']) + ['uiqm', 'uism', 'uciqe']
+    with open(join(args.out_dir, 'metrics.csv'), 'w', newline='') as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
 
-                t.set_postfix_str("name: {} | old [hw]: {}/{} | new [hw]: {}/{}".format(str(m), h,w, output.shape[0], output.shape[1]))
-                t.update(1)
-                
-        end = time.time()
-        print('Total time taken in secs : '+str(end-st))
-        print('Per image (avg): '+ str(float((end-st)/len(total_files))))
-        print('Path len list: ' + str(path_len_list))
-        print('Path len (avg): ' + str(int(total_path_len/len(total_files))))
+    mean = {key: float(np.mean([row[key] for row in rows])) for key in fields if key != 'name'}
+    summary = {
+        'checkpoint': args.ckpt,
+        'epoch': int(ckpt.get('epoch', -1)),
+        'dataset': args.test_inp,
+        'num_images': len(rows),
+        'image_size': list(IM_RES),
+        'mean_metrics': mean,
+    }
+    with open(join(args.out_dir, 'summary.json'), 'w') as file:
+        json.dump(summary, file, indent=2)
 
-        
-        ### compute SSIM and PSNR
-        SSIM_measures, PSNR_measures = SSIMs_PSNRs(CLEAN_DIR, result_dir)
-        print("SSIM on {0} samples".format(len(SSIM_measures))+"\n")
-        print("Mean: {0} std: {1}".format(np.mean(SSIM_measures), np.std(SSIM_measures))+"\n")
-        print("PSNR on {0} samples".format(len(PSNR_measures))+"\n")
-        print("Mean: {0} std: {1}".format(np.mean(PSNR_measures), np.std(PSNR_measures))+"\n")
-        # # inp_uqims = measure_UIQMs(result_dir)
-        # # print ("Input UIQMs >> Mean: {0} std: {1}".format(np.mean(inp_uqims), np.std(inp_uqims)))
-        # # # shutil.rmtree(result_dir)
+    print('\n===== 测试集均值 =====')
+    if args.nr:
+        print(f'N={len(rows)}  UIQM={mean["uiqm"]:.4f}  UISM={mean["uism"]:.4f}  UCIQE={mean["uciqe"]:.4f}')
+    else:
+        print(f'N={len(rows)}  PSNR={mean["psnr"]:.3f}  SSIM={mean["ssim"]:.4f}  '
+              f'LPIPS={mean["lpips"]:.4f}  UIQM={mean["uiqm"]:.4f}  UISM={mean["uism"]:.4f}  UCIQE={mean["uciqe"]:.4f}')
+    print(f'结果目录：{args.out_dir}')
+    return summary
+
+
+if __name__ == '__main__':
+    main()
