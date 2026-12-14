@@ -1,0 +1,20 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local environment and secrets
+.env
+.env.*
+
+# Datasets and generated images
+datasets/
+facades/
+astar_visual_outputs/
+visualizations/
+
+# Training and evaluation artifacts
+outputs/
+ckpt/
+*.pt
+*.pth
