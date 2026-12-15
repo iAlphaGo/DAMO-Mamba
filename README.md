@@ -2,44 +2,6 @@
 
 DAMO-Mamba 是一个面向水下图像增强的轻量级模型。核心思想是在编码特征上引入**退化感知的多方向 Mamba 扫描**：由退化先验为每个像素自适应分配水平/垂直、正向/反向四个扫描方向的权重，再经结构保持融合与门控解码器重建图像。
 
-## 主要特点
-
-- **双域双流编码器**：空间卷积分支与 FFT 幅值/相位分支并行提取特征。
-- **四方向共享 Mamba 扫描**：行优先正向、行优先反向、列优先正向、列优先反向，共用同一套 Mamba 参数。
-- **退化感知路由**：利用 Sobel 梯度能量与局部方差先验，逐像素预测四个方向的融合权重。
-- **结构保持融合**：方向加权修正经门控注入原始特征，并在低退化区域补充高频细节。
-- **纯 PyTorch 实现**：选择性扫描由 `cumsum` 完成，不依赖 `mamba_ssm` 或自定义 CUDA 扩展。
-- **轻量**：在 256×256 输入下约 **0.873M 参数、9.76G MACs**（RTX 3080，FP32，batch=1）。
-
-## 网络结构
-
-```text
-输入图像 x
-   │
-   ├─ DualStreamEncoder
-   │     ├─ 空间分支：Conv + ConvAttentionBlock ×2
-   │     └─ 频域分支：FFT 幅值/相位 → Conv ×2
-   │     └─ 逐级融合 → 特征 F  [B, 96, H/4, W/4]
-   │
-   ├─ AdaptiveDegradationScanStrategy
-   │     ├─ DegradationAwareRouter → 退化图 deg、方向权重 w_k
-   │     ├─ 四方向 Mamba 扫描（共享 MambaBlock ×4）→ c_k
-   │     ├─ 加权融合 Σ w_k·c_k
-   │     └─ StructurePreservingFusion → F'
-   │
-   └─ GatedSynthesisDecoder(F, F') → 增强图像
-```
-
-| 模块 | 作用 |
-|---|---|
-| `DualStreamEncoder` | 空间与频域双流特征提取及融合 |
-| `ConvAttentionBlock` | 卷积 + 降采样自注意力，增强局部与全局建模 |
-| `MambaBlock` | 选择性状态空间扫描，含纯 PyTorch 实现 |
-| `DegradationAwareRouter` | 生成退化密度图与逐像素方向权重 |
-| `AdaptiveDegradationScanStrategy` | 四方向扫描、加权与结构保持融合 |
-| `StructurePreservingFusion` | 门控注入修正并补充低退化区细节 |
-| `GatedSynthesisDecoder` | 双特征门控融合与两级上采样重建 |
-
 ## 目录结构
 
 ```text
